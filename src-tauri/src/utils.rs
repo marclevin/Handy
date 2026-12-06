@@ -261,6 +261,46 @@ pub fn is_wayland() -> bool {
             .unwrap_or(false)
 }
 
+/// Whether GTK is drawing through X11 (including XWayland). Must be called on
+/// the GTK main thread after GTK has been initialized.
+#[cfg(target_os = "linux")]
+pub fn gdk_backend_is_x11() -> bool {
+    use gtk::glib::prelude::ObjectExt;
+    gtk::gdk::Display::default()
+        .map(|d| d.type_().name() == "GdkX11Display")
+        .unwrap_or(false)
+}
+
+/// On GNOME Wayland, draw Handy's windows through XWayland.
+///
+/// Mutter implements neither wlr-layer-shell nor client-side window
+/// positioning, so a native Wayland overlay lands wherever the compositor
+/// decides (usually centered or top-left) and can take keyboard focus away
+/// from the app that should receive the transcription. As an XWayland window
+/// the overlay can be placed bottom/top-center, kept above other windows, and
+/// refuse focus, matching macOS. Everything else (clipboard, paste tools,
+/// global shortcuts via the portal) still talks Wayland.
+///
+/// GDK falls back to Wayland if XWayland is unavailable. Skipped when the user
+/// chose a backend (`GDK_BACKEND` / `HANDY_GDK_BACKEND`) or set
+/// `HANDY_NO_GNOME_XWAYLAND=1`. Must run before GTK initializes.
+#[cfg(target_os = "linux")]
+pub fn prefer_xwayland_on_gnome() {
+    let backend_unset = std::env::var("GDK_BACKEND")
+        .map(|v| v.trim().is_empty())
+        .unwrap_or(true);
+    let has_x_display = std::env::var("DISPLAY")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false);
+    if is_gnome_wayland()
+        && backend_unset
+        && has_x_display
+        && !env_flag_enabled("HANDY_NO_GNOME_XWAYLAND")
+    {
+        std::env::set_var("GDK_BACKEND", "x11,wayland");
+    }
+}
+
 /// Check if running on KDE Plasma desktop environment
 #[cfg(target_os = "linux")]
 pub fn is_kde_plasma() -> bool {

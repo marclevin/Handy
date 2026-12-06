@@ -11,6 +11,10 @@ fn main() {
     // never sees the forced value.
     #[cfg(target_os = "linux")]
     handy_app_lib::apply_handy_gdk_backend();
+    // GNOME Wayland can't place or stack the recording overlay; run the
+    // windows through XWayland unless the user picked a backend.
+    #[cfg(target_os = "linux")]
+    handy_app_lib::prefer_xwayland_on_gnome();
 
     handy_app_lib::webkit_renderer::apply();
 

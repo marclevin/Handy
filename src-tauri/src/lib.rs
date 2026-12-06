@@ -39,9 +39,9 @@ pub use cli::CliArgs;
 #[cfg(debug_assertions)]
 use specta_typescript::{BigIntExportBehavior, Typescript};
 use tauri_specta::{collect_commands, collect_events, Builder};
-#[cfg(target_os = "linux")]
-pub use utils::apply_handy_gdk_backend;
 pub use utils::env_flag_enabled;
+#[cfg(target_os = "linux")]
+pub use utils::{apply_handy_gdk_backend, prefer_xwayland_on_gnome};
 #[cfg(target_os = "linux")]
 pub use utils::{disable_gamescope_wsi_layer, gamescope_wsi_disabled_by_handy};
 

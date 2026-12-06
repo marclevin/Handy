@@ -428,7 +428,9 @@ pub fn create_recording_overlay(app_handle: &AppHandle) {
     // to the window's bottom edge, was drawn below the screen (#1950). The
     // window has no decorations, so this offers the user nothing new.
     #[cfg(target_os = "linux")]
-    let resizable = !utils::is_wayland();
+    // Decided by GTK's actual backend, not the session type: on GNOME Wayland
+    // Handy draws through XWayland (see utils::prefer_xwayland_on_gnome).
+    let resizable = utils::gdk_backend_is_x11();
     #[cfg(not(target_os = "linux"))]
     let resizable = false;
 
@@ -473,6 +475,9 @@ pub fn create_recording_overlay(app_handle: &AppHandle) {
                     if let Ok(gtk_window) = window.gtk_window() {
                         use gtk::prelude::GtkWindowExt;
                         gtk_window.set_focus_on_map(false);
+                        // Never take keyboard focus (e.g. when clicked), so the
+                        // transcription always pastes into the user's app.
+                        gtk_window.set_accept_focus(false);
                     }
                 }
             }
