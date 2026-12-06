@@ -21,11 +21,11 @@
 //! Set `HANDY_NO_PORTAL_SHORTCUTS=1` to disable it.
 
 use log::{debug, error, info, warn};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::AppHandle;
 use zbus::blocking::{Connection, MessageIterator};
 use zbus::message::Type as MessageType;
@@ -63,8 +63,10 @@ struct PortalState {
     wanted: Mutex<BTreeMap<String, Wanted>>,
     /// Shortcuts bound in the current session, keyed by portal shortcut id.
     bound: Mutex<HashMap<String, Wanted>>,
-    /// Portal shortcut ids currently held down (deduplicates key repeat).
-    pressed: Mutex<HashSet<String>>,
+    /// Portal shortcut ids currently held down, with hold tracking.
+    pressed: Mutex<HashMap<String, Hold>>,
+    /// When each shortcut was last released (to drop late key repeats).
+    released_at: Mutex<HashMap<String, Instant>>,
     session: Mutex<Option<String>>,
     rebind_tx: Mutex<Sender<()>>,
 }
@@ -121,7 +123,8 @@ fn init(app: &AppHandle) -> Result<PortalState, String> {
         conn: conn.clone(),
         wanted: Mutex::new(BTreeMap::new()),
         bound: Mutex::new(HashMap::new()),
-        pressed: Mutex::new(HashSet::new()),
+        pressed: Mutex::new(HashMap::new()),
+        released_at: Mutex::new(HashMap::new()),
         session: Mutex::new(None),
         rebind_tx: Mutex::new(tx),
     };
@@ -145,6 +148,14 @@ fn init(app: &AppHandle) -> Result<PortalState, String> {
     std::thread::Builder::new()
         .name("portal-shortcut-binder".into())
         .spawn(move || rebind_loop(rx))
+        .map_err(|e| e.to_string())?;
+
+    let app_for_watchdog = app.clone();
+    let repeat = KeyRepeat::from_gsettings();
+    debug!("Key repeat for portal hold tracking: {repeat:?}");
+    std::thread::Builder::new()
+        .name("portal-shortcut-watchdog".into())
+        .spawn(move || release_watchdog(app_for_watchdog, repeat))
         .map_err(|e| e.to_string())?;
 
     Ok(state)
@@ -491,25 +502,139 @@ fn listen_for_signals(app: AppHandle, signals: MessageIterator) {
             continue;
         };
 
-        {
+        let now = Instant::now();
+        let changed = {
             let mut pressed = state.pressed.lock().unwrap_or_else(|e| e.into_inner());
-            let changed = if is_pressed {
-                pressed.insert(id.clone())
+            let mut released_at = state.released_at.lock().unwrap_or_else(|e| e.into_inner());
+            if is_pressed {
+                if let Some(hold) = pressed.get_mut(&id) {
+                    // Key repeat: GNOME re-sends Activated while the key is held.
+                    hold.last_seen = now;
+                    hold.repeating = true;
+                    false
+                } else if released_at
+                    .get(&id)
+                    .is_some_and(|t| now.duration_since(*t) < LATE_REPEAT_WINDOW)
+                {
+                    // A repeat that raced past the release; not a new press.
+                    false
+                } else {
+                    pressed.insert(
+                        id.clone(),
+                        Hold {
+                            wanted: w.clone(),
+                            last_seen: now,
+                            repeating: false,
+                        },
+                    );
+                    true
+                }
+            } else if pressed.remove(&id).is_some() {
+                released_at.insert(id.clone(), now);
+                true
             } else {
-                pressed.remove(&id)
-            };
-            if !changed {
-                continue; // key repeat or a stray release
+                false // already released (e.g. by the watchdog)
             }
+        };
+        if changed {
+            emit(&app, &w, is_pressed, "portal");
         }
-
-        debug!(
-            "portal shortcut event: binding={}, shortcut={}, pressed={}",
-            w.binding_id, w.accelerator, is_pressed
-        );
-        handle_shortcut_event(&app, &w.binding_id, &w.accelerator, is_pressed);
     }
     warn!("Portal shortcut signal stream ended");
+}
+
+/// A Deactivated that never arrives (or arrives before the last repeat)
+/// would leave the key "held" forever. Must exceed any gap between repeats.
+const LATE_REPEAT_WINDOW: Duration = Duration::from_millis(120);
+
+struct Hold {
+    wanted: Wanted,
+    last_seen: Instant,
+    repeating: bool,
+}
+
+fn emit(app: &AppHandle, w: &Wanted, is_pressed: bool, source: &str) {
+    debug!(
+        "portal shortcut event ({source}): binding={}, shortcut={}, pressed={}",
+        w.binding_id, w.accelerator, is_pressed
+    );
+    handle_shortcut_event(app, &w.binding_id, &w.accelerator, is_pressed);
+}
+
+/// The desktop's key-repeat settings. While a shortcut is held, GNOME repeats
+/// `Activated` at this rate, so a silence longer than the repeat cadence means
+/// the key was released even if `Deactivated` got lost.
+#[derive(Debug, Clone, Copy)]
+struct KeyRepeat {
+    enabled: bool,
+    delay: Duration,
+    interval: Duration,
+}
+
+impl KeyRepeat {
+    fn from_gsettings() -> Self {
+        let get = |key: &str| -> Option<String> {
+            let out = std::process::Command::new("gsettings")
+                .args(["get", "org.gnome.desktop.peripherals.keyboard", key])
+                .output()
+                .ok()?;
+            out.status
+                .success()
+                .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        };
+        let ms = |key: &str, default: u64| -> u64 {
+            get(key)
+                .and_then(|v| v.rsplit(' ').next().and_then(|n| n.parse().ok()))
+                .unwrap_or(default)
+        };
+        Self {
+            // Unknown desktop: don't guess, rely on Deactivated alone.
+            enabled: crate::utils::is_gnome() && get("repeat").as_deref() != Some("false"),
+            delay: Duration::from_millis(ms("delay", 500)),
+            interval: Duration::from_millis(ms("repeat-interval", 30)),
+        }
+    }
+
+    /// How long without an Activated before a held key counts as released.
+    fn silence_limit(&self, repeating: bool) -> Duration {
+        let slack = (self.interval * 4).max(Duration::from_millis(150));
+        if repeating {
+            slack
+        } else {
+            self.delay + slack
+        }
+    }
+}
+
+fn release_watchdog(app: AppHandle, repeat: KeyRepeat) {
+    if !repeat.enabled {
+        return;
+    }
+    loop {
+        std::thread::sleep(Duration::from_millis(40));
+        let Some(state) = state() else { continue };
+        let now = Instant::now();
+        let expired: Vec<Wanted> = {
+            let mut pressed = state.pressed.lock().unwrap_or_else(|e| e.into_inner());
+            let mut released_at = state.released_at.lock().unwrap_or_else(|e| e.into_inner());
+            let ids: Vec<String> = pressed
+                .iter()
+                .filter(|(_, h)| {
+                    now.duration_since(h.last_seen) > repeat.silence_limit(h.repeating)
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            ids.into_iter()
+                .filter_map(|id| {
+                    released_at.insert(id.clone(), now);
+                    pressed.remove(&id).map(|h| h.wanted)
+                })
+                .collect()
+        };
+        for w in expired {
+            emit(&app, &w, false, "repeat stopped");
+        }
+    }
 }
 
 /// Convert a Handy accelerator (`ctrl+alt+space`) to the portal's trigger
