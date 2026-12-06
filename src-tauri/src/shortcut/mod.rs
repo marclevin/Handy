@@ -5,12 +5,16 @@
 //!
 //! - `tauri`: Uses Tauri's built-in global-shortcut plugin
 //! - `handy_keys`: Uses the handy-keys library for more control
+//! - `portal` (Linux/Wayland): the XDG GlobalShortcuts portal, used
+//!   transparently in place of `tauri` in Wayland sessions
 //!
 //! The active implementation is determined by the `keyboard_implementation`
 //! setting and can be changed at runtime.
 
 mod handler;
 pub mod handy_keys;
+#[cfg(target_os = "linux")]
+pub mod portal;
 pub mod tauri_impl;
 
 use log::{debug, error, info, warn};
